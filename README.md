@@ -37,7 +37,7 @@ https://github.com/abd3-13/arm64-docker-images/releases/latest/download/manifest
 ## Download and load
 
 ```bash
-base=https://github.com/<owner>/<repo>/releases/latest/download
+base=https://github.com/abd3-13/arm64-docker-images/releases/latest/download
 
 curl -LO "$base/nginx-latest-arm64.tar.gz"
 curl -LO "$base/SHA256SUMS"
