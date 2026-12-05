@@ -29,9 +29,9 @@ Each run does a normal `docker pull --platform linux/arm64`, so a tag like
 Stable download links (they always serve the newest run):
 
 ```text
-https://github.com/<owner>/<repo>/releases/latest/download/<image>-<tag>-arm64.tar.gz
-https://github.com/<owner>/<repo>/releases/latest/download/SHA256SUMS
-https://github.com/<owner>/<repo>/releases/latest/download/manifest.txt
+https://github.com/abd3-13/arm64-docker-images/releases/latest/download/<image>-<tag>-arm64.tar.gz
+https://github.com/abd3-13/arm64-docker-images/releases/latest/download/SHA256SUMS
+https://github.com/abd3-13/arm64-docker-images/releases/latest/download/manifest.txt
 ```
 
 ## Download and load
