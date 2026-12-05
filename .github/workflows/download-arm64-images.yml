@@ -40,11 +40,6 @@ on:
         required: false
         type: boolean
         default: false
-  schedule:
-    # Daily refresh so the release tracks upstream :latest tags. Remove this
-    # block if you only want manual runs. docker pull always resolves the tag to
-    # the current digest, so each run picks up new image versions.
-    - cron: "37 4 * * *"
 
 permissions:
   contents: write
@@ -59,29 +54,17 @@ jobs:
       - name: Build image list
         id: images
         env:
-          EVENT: ${{ github.event_name }}
           PRESET: ${{ inputs.preset }}
           CUSTOM: ${{ inputs.custom_images }}
-          # Images refreshed by the daily schedule. Keep in sync with the
-          # presets above (or trim it down to just what you need).
-          SCHEDULE_IMAGES: |
-            alpine:latest
-            nginx:latest
-            postgres:17-alpine
-            redis:7-alpine
         run: |
           set -euo pipefail
 
-          if [ "$EVENT" = "schedule" ]; then
-            raw="$SCHEDULE_IMAGES"
-          else
-            raw=""
-            case "$PRESET" in
-              ""|custom*) ;;
-              *) raw="$PRESET" ;;
-            esac
-            raw="$raw"$'\n'"${CUSTOM:-}"
-          fi
+          raw=""
+          case "$PRESET" in
+            ""|custom*) ;;
+            *) raw="$PRESET" ;;
+          esac
+          raw="$raw"$'\n'"${CUSTOM:-}"
 
           images="$(printf '%s\n' "$raw" \
             | tr ',' '\n' \

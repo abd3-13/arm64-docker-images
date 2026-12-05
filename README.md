@@ -12,7 +12,7 @@ Each run does a normal `docker pull --platform linux/arm64`, so a tag like
 
 | File | Purpose |
 | --- | --- |
-| `.github/workflows/download-arm64-images.yml` | The UI: preset dropdown, free-text image list, daily refresh. |
+| `.github/workflows/download-arm64-images.yml` | The UI: preset dropdown and free-text image list, run on demand. |
 | `.github/workflows/arm64-image-downloader.yml` | Reusable core (`workflow_call`). Pull, save, publish. |
 
 ## Quick start
@@ -74,8 +74,7 @@ Edit the `options:` list in `download-arm64-images.yml`:
           - ghcr.io/you/app:latest
 ```
 
-Every entry is passed to `docker pull` verbatim. If you keep the daily refresh,
-also update `SCHEDULE_IMAGES` in the `select` job.
+Every entry is passed to `docker pull` verbatim.
 
 ## Reuse from another repo
 
@@ -87,14 +86,12 @@ name: Refresh ARM64 images
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: "0 4 * * *"
 
 jobs:
   arm64:
     permissions:
       contents: write
-    uses: your-user/arm64-image-downloader/.github/workflows/arm64-image-downloader.yml@main
+    uses: abd3-13/arm64-docker-images/.github/workflows/arm64-image-downloader.yml@main
     with:
       images: |
         ghcr.io/you/app:latest
