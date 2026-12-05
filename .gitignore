@@ -1,0 +1,4 @@
+dist/
+previous/
+*.tar
+*.tar.gz

@@ -1,0 +1,111 @@
+name: Download ARM64 Docker images
+
+# The "UI" over the reusable workflow. Pick a preset from the dropdown, add
+# extra image references in the text box, and this publishes a rolling release
+# with linux/arm64 tarballs.
+#
+# To add your own presets, append to the `options:` list below. Every entry is
+# passed to `docker pull` verbatim, so use a full image reference.
+
+on:
+  workflow_dispatch:
+    inputs:
+      preset:
+        description: "Preset image to export (add your own in this workflow file)."
+        required: true
+        type: choice
+        default: alpine:latest
+        options:
+          - alpine:latest
+          - nginx:latest
+          - postgres:17-alpine
+          - redis:7-alpine
+          - custom (use the text box below)
+      custom_images:
+        description: "Extra image references, one per line or comma separated (optional)."
+        required: false
+        type: string
+      release_tag:
+        description: "Rolling release tag (assets are replaced on every run)."
+        required: false
+        type: string
+        default: arm64-latest
+      prerelease:
+        description: "Mark the release as a pre-release (it will not be Latest)."
+        required: false
+        type: boolean
+        default: false
+      dry_run:
+        description: "Only build, upload the tarballs as a workflow artifact."
+        required: false
+        type: boolean
+        default: false
+  schedule:
+    # Daily refresh so the release tracks upstream :latest tags. Remove this
+    # block if you only want manual runs. docker pull always resolves the tag to
+    # the current digest, so each run picks up new image versions.
+    - cron: "37 4 * * *"
+
+permissions:
+  contents: write
+
+jobs:
+  select:
+    name: Collect images
+    runs-on: ubuntu-latest
+    outputs:
+      images: ${{ steps.images.outputs.images }}
+    steps:
+      - name: Build image list
+        id: images
+        env:
+          EVENT: ${{ github.event_name }}
+          PRESET: ${{ inputs.preset }}
+          CUSTOM: ${{ inputs.custom_images }}
+          # Images refreshed by the daily schedule. Keep in sync with the
+          # presets above (or trim it down to just what you need).
+          SCHEDULE_IMAGES: |
+            alpine:latest
+            nginx:latest
+            postgres:17-alpine
+            redis:7-alpine
+        run: |
+          set -euo pipefail
+
+          if [ "$EVENT" = "schedule" ]; then
+            raw="$SCHEDULE_IMAGES"
+          else
+            raw=""
+            case "$PRESET" in
+              ""|custom*) ;;
+              *) raw="$PRESET" ;;
+            esac
+            raw="$raw"$'\n'"${CUSTOM:-}"
+          fi
+
+          images="$(printf '%s\n' "$raw" \
+            | tr ',' '\n' \
+            | sed -e 's/#.*//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
+            | awk 'NF && !seen[$0]++')"
+
+          [ -n "$images" ] || { echo "::error::No images selected."; exit 1; }
+          echo "Images to export:"
+          printf '%s\n' "$images"
+
+          {
+            echo "images<<__IMAGES_EOF__"
+            printf '%s\n' "$images"
+            echo "__IMAGES_EOF__"
+          } >> "$GITHUB_OUTPUT"
+
+  download:
+    name: Export and release
+    needs: select
+    permissions:
+      contents: write
+    uses: ./.github/workflows/arm64-image-downloader.yml
+    with:
+      images: ${{ needs.select.outputs.images }}
+      release_tag: ${{ inputs.release_tag || 'arm64-latest' }}
+      prerelease: ${{ inputs.prerelease || false }}
+      dry_run: ${{ inputs.dry_run || false }}

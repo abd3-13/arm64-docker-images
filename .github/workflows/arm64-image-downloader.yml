@@ -1,0 +1,267 @@
+name: ARM64 image downloader (reusable)
+
+# Reusable core workflow. It pulls images for the requested platform, saves them
+# as gzipped docker-archive tarballs and publishes them to a rolling release.
+#
+# Call it from another workflow:
+#
+#   jobs:
+#     arm64:
+#       permissions:
+#         contents: write
+#       uses: owner/repo/.github/workflows/arm64-image-downloader.yml@main
+#       with:
+#         images: |
+#           nginx:latest
+#           ghcr.io/you/app:latest
+#
+# Or use the ready-made UI in download-arm64-images.yml, which has a preset list
+# and a free-text box.
+
+on:
+  workflow_call:
+    inputs:
+      images:
+        description: "Image references to export, one per line (commas also work)."
+        required: true
+        type: string
+      release_tag:
+        description: "Rolling release tag that holds the tarballs."
+        required: false
+        type: string
+        default: arm64-latest
+      release_name:
+        description: "Release title."
+        required: false
+        type: string
+        default: ARM64 Docker image tarballs
+      platform:
+        description: "Target platform to export."
+        required: false
+        type: string
+        default: linux/arm64
+      prerelease:
+        description: "Publish as a pre-release. A pre-release can never be the repository's Latest release."
+        required: false
+        type: boolean
+        default: false
+      dry_run:
+        description: "Only build the tarballs and upload them as a workflow artifact."
+        required: false
+        type: boolean
+        default: false
+    outputs:
+      release_url:
+        description: "URL of the published release (empty on a dry run)."
+        value: ${{ jobs.export.outputs.release_url }}
+
+permissions:
+  contents: write
+
+jobs:
+  export:
+    name: Export ${{ inputs.platform }} images
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    # Serialize runs that write to the same rolling release.
+    concurrency:
+      group: arm64-images-${{ inputs.release_tag }}
+      cancel-in-progress: false
+    outputs:
+      release_url: ${{ steps.publish.outputs.release_url }}
+    steps:
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc || true
+          sudo docker image prune --all --force || true
+          df -h /
+
+      - name: Pull and export images
+        env:
+          IMAGES: ${{ inputs.images }}
+          PLATFORM: ${{ inputs.platform }}
+          OUT_DIR: dist
+        run: |
+          cat > "$RUNNER_TEMP/export.sh" <<'SCRIPT'
+          set -euo pipefail
+
+          PLATFORM="${PLATFORM:-linux/arm64}"
+          OUT_DIR="${OUT_DIR:-dist}"
+          WANT_OS="${PLATFORM%%/*}"
+          WANT_ARCH="${PLATFORM##*/}"
+          MAX_ASSET_BYTES=$((2 * 1024 * 1024 * 1024)) # GitHub's per-asset limit
+
+          log() { printf '\n=== %s\n' "$*"; }
+          die() { echo "::error::$*" >&2; exit 1; }
+
+          [ -n "${IMAGES:-}" ] || die "No image references were provided."
+          mkdir -p "$OUT_DIR"
+
+          # Split on newlines/commas, strip comments and blanks, drop duplicates.
+          mapfile -t refs < <(
+            printf '%s\n' "$IMAGES" \
+              | tr ',' '\n' \
+              | sed -e 's/#.*//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
+              | awk 'NF && !seen[$0]++'
+          )
+          ((${#refs[@]} > 0)) || die "No image references were provided."
+
+          # nginx:latest        -> nginx-latest-<arch>.tar.gz
+          # repo@sha256:abc...  -> repo-<arch>.tar.gz with a short digest tag
+          asset_name() {
+            local ref="$1" name last tag out
+            name="${ref%%@*}"
+            last="${name##*/}"
+            if [[ "$last" == *:* ]]; then
+              tag="${last##*:}"
+              last="${last%%:*}"
+            else
+              tag="latest"
+            fi
+            if [[ "$ref" == *@sha256:* ]]; then
+              tag="sha-${ref##*sha256:}"
+              tag="${tag:0:12}"
+            fi
+            out="${last}-${tag}-${WANT_ARCH}.tar.gz"
+            printf '%s' "$out" | tr -c 'A-Za-z0-9._-' '-'
+          }
+
+          # Two images can share a repo name (e.g. docker.io/library/nginx and
+          # ghcr.io/someone/nginx). Disambiguate those with the full reference.
+          declare -A asset_count=()
+          for ref in "${refs[@]}"; do
+            name="$(asset_name "$ref")"
+            asset_count["$name"]=$(( ${asset_count["$name"]:-0} + 1 ))
+          done
+
+          manifest="$OUT_DIR/manifest.txt"
+          assets="$OUT_DIR/assets.txt"
+          : > "$manifest"
+          : > "$assets"
+          total=0
+
+          for ref in "${refs[@]}"; do
+            [[ "$ref" =~ ^[A-Za-z0-9][A-Za-z0-9._/:@-]*$ ]] || die "Invalid image reference: $ref"
+
+            name="$(asset_name "$ref")"
+            if ((${asset_count["$name"]:-0} > 1)); then
+              slug="$(printf '%s' "${ref%%@*}" | tr '/:@' '---')"
+              name="$(printf '%s' "${slug}-${WANT_ARCH}.tar.gz" | tr -c 'A-Za-z0-9._-' '-')"
+            fi
+
+            log "Pulling $ref ($PLATFORM)"
+            # A plain pull always resolves the tag to the current digest, so
+            # reruns pick up a new :latest automatically.
+            docker pull --quiet --platform "$PLATFORM" "$ref" \
+              || die "Pull failed for $ref. Check the name and that it is published for $PLATFORM."
+
+            got_os="$(docker image inspect --format '{{.Os}}' "$ref")"
+            got_arch="$(docker image inspect --format '{{.Architecture}}' "$ref")"
+            [[ "$got_os" == "$WANT_OS" && "$got_arch" == "$WANT_ARCH" ]] \
+              || die "Expected $PLATFORM but pulled $got_os/$got_arch for $ref."
+
+            log "Saving $OUT_DIR/$name"
+            docker save "$ref" | gzip -6 > "$OUT_DIR/$name"
+
+            bytes="$(stat -c %s "$OUT_DIR/$name")"
+            ((bytes <= MAX_ASSET_BYTES)) \
+              || die "$name is $(numfmt --to=iec --suffix=B "$bytes"), over GitHub's 2 GiB per-asset limit."
+
+            sha="$(sha256sum "$OUT_DIR/$name" | cut -d' ' -f1)"
+            digest="$(docker image inspect --format '{{index .RepoDigests 0}}' "$ref" 2>/dev/null || true)"
+            digest="${digest##*@}"
+            [ -n "$digest" ] || digest="$(docker image inspect --format '{{.Id}}' "$ref")"
+
+            printf '%s\t%s\t%s\t%s\t%s\n' "$ref" "$digest" "$name" "$sha" "$bytes" >> "$manifest"
+            printf '%s\n' "$name" >> "$assets"
+            total=$((total + bytes))
+
+            # Keep disk usage flat when exporting several images.
+            docker image rm --force "$ref" >/dev/null 2>&1 || true
+          done
+
+          awk -F'\t' '{ printf "%s  %s\n", $4, $3 }' "$manifest" > "$OUT_DIR/SHA256SUMS"
+
+          {
+            printf '# ARM64 Docker image tarballs\n\n'
+            printf 'Exported for `%s` on %s.\n\n' "$PLATFORM" "$(date -u '+%Y-%m-%d %H:%M UTC')"
+            printf '| Image | Digest | File | Size |\n'
+            printf '| --- | --- | --- | --- |\n'
+            while IFS=$'\t' read -r img digest file sha bytes; do
+              [ -n "$img" ] || continue
+              printf '| `%s` | `%s` | `%s` | %s |\n' \
+                "$img" "$digest" "$file" "$(numfmt --to=iec --suffix=B "$bytes")"
+            done < "$manifest"
+            printf '\n## Load\n\n```bash\ngunzip -c <file>.tar.gz | docker load\n```\n'
+            printf '\n## Verify\n\n```bash\nsha256sum -c SHA256SUMS\n```\n'
+          } > "$OUT_DIR/release-notes.md"
+
+          log "Exported ${#refs[@]} image(s), $(numfmt --to=iec --suffix=B "$total") total"
+          cat "$manifest"
+          SCRIPT
+          bash "$RUNNER_TEMP/export.sh"
+
+      - name: Show summary
+        if: always()
+        run: |
+          if [ -f dist/release-notes.md ]; then
+            cat dist/release-notes.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload tarballs as artifact (dry run)
+        if: inputs.dry_run
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.release_tag }}-images
+          path: dist/
+          retention-days: 7
+
+      - name: Publish release
+        id: publish
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+          TITLE: ${{ inputs.release_name }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+
+          flags=()
+          if [ "$PRERELEASE" = "true" ]; then
+            flags+=(--prerelease --latest=false)
+          else
+            flags+=(--prerelease=false --latest)
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$TITLE" --notes-file dist/release-notes.md "${flags[@]}"
+          else
+            gh release create "$TAG" --target "$GITHUB_SHA" --title "$TITLE" \
+              --notes-file dist/release-notes.md "${flags[@]}"
+          fi
+
+          # Delete assets that are no longer part of this run (only assets this
+          # workflow owns, so manually added files are left alone).
+          while IFS= read -r asset; do
+            [ -n "$asset" ] || continue
+            case "$asset" in
+              *.tar.gz|manifest.txt|SHA256SUMS)
+                if ! grep -qxF -- "$asset" dist/assets.txt; then
+                  echo "Removing stale asset: $asset"
+                  gh release delete-asset "$TAG" "$asset" --yes
+                fi
+                ;;
+            esac
+          done < <(gh release view "$TAG" --json assets --jq '.assets[].name')
+
+          mapfile -t files < <(
+            find dist -maxdepth 1 -type f \
+              \( -name '*.tar.gz' -o -name 'manifest.txt' -o -name 'SHA256SUMS' \) \
+              | sort
+          )
+          gh release upload "$TAG" "${files[@]}" --clobber
+
+          url="$(gh release view "$TAG" --json url --jq '.url')"
+          echo "release_url=$url" >> "$GITHUB_OUTPUT"
+          echo "Published: $url"
